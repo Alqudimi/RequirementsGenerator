@@ -1,4 +1,5 @@
-
+from datetime import datetime, timezone
+from importlib import metadata as importlib_metadata
 import os
 import sys
 import time
@@ -6,7 +7,6 @@ import platform
 import logging
 import asyncio
 import inspect
-import pkg_resources
 from typing import Dict, List, Set, Tuple, Optional, Any, Union, Callable, Generator
 from pathlib import Path
 import psutil
@@ -18,7 +18,7 @@ import ast
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
 from rich.console import Console
 
-from core.models import AnalysisMode, DependencyInfo, DependencyStatus, ImportType, LicenseInfo, OutputFormat, SecurityVulnerability
+from core.models import AnalysisMode, DependencyInfo, DependencyStatus, ImportType, LicenseInfo, OutputFormat, SecurityVulnerability, DependencyUsage
 from core.config import load_config
 from utils.cache_manager import CacheManager
 from utils.pypi_client import AsyncPyPIClient
@@ -80,7 +80,11 @@ class AdvancedPythonDependencyAnalyzer:
         
     def _get_standard_libraries(self) -> Set[str]:
         """الحصول على قائمة بالمكتبات القياسية في بايثون"""
-        return set(sys.builtin_module_names) | set(p.stem for p in Path(sys.prefix).joinpath("lib").glob("python*/"))
+        try:
+            stdlibs = set(sys.stdlib_module_names)
+        except AttributeError:
+            stdlibs = set()
+        return stdlibs | set(sys.builtin_module_names)
 
     def scan_directory(self, path: str) -> List[str]:
         """مسح المجلد المحدد لجمع ملفات بايثون"""
@@ -178,7 +182,7 @@ class AdvancedPythonDependencyAnalyzer:
                 if name in bulk_info and bulk_info[name]:
                     pypi_data = bulk_info[name]
                     try:
-                        installed_version = pkg_resources.get_distribution(name).version
+                        installed_version = importlib_metadata.version(name)
                         info.version = installed_version
                         info.status = DependencyStatus.INSTALLED
                         
@@ -190,12 +194,12 @@ class AdvancedPythonDependencyAnalyzer:
                         
                         info.homepage = pypi_data["info"]["home_page"]
                         info.summary = pypi_data["info"]["summary"]
-                        info.size = sum(f.stat().st_size for f in Path(pkg_resources.get_distribution(name).location).rglob("*") if f.is_file()) if pkg_resources.get_distribution(name).location else None
+                        info.size = self._distribution_size_on_disk(name)
                         info.download_count = pypi_data["info"].get("downloads", {}).get("last_day")
                         info.maintainers = [author["name"] for author in pypi_data["info"].get("authors", [])]
                         info.github_stats = self._get_github_stats(pypi_data["info"].get("home_page"))
                         
-                    except pkg_resources.DistributionNotFound:
+                    except importlib_metadata.PackageNotFoundError:
                         info.status = DependencyStatus.NOT_INSTALLED
                     except Exception as e:
                         info.status = DependencyStatus.ERROR
@@ -228,26 +232,51 @@ class AdvancedPythonDependencyAnalyzer:
                     if license_name:
                         info.license_info = await self._get_license_info(license_name)
 
+    def _distribution_size_on_disk(self, package_name: str) -> Optional[int]:
+        """حساب حجم الحزمة المثبتة على القرص باستخدام importlib.metadata"""
+        try:
+            dist = importlib_metadata.distribution(package_name)
+            # dist._path هو مسار مجلد dist-info؛ الحزمة نفسها في نفس الأب
+            if not dist._path:
+                return None
+            package_root = Path(dist._path).parent
+            installed_files = dist.files or []
+            total = 0
+            for rel_path in installed_files:
+                abs_path = package_root / str(rel_path)
+                try:
+                    if abs_path.is_file():
+                        total += abs_path.stat().st_size
+                except OSError:
+                    continue
+            return total
+        except Exception as e:
+            logger.debug(f"Could not compute size for {package_name}: {e}")
+        return None
+
     def _get_package_license(self, package_name: str) -> Optional[str]:
         """محاولة استنتاج ترخيص الحزمة"""
         try:
-            dist = pkg_resources.get_distribution(package_name)
-            for line in dist.get_metadata_lines("METADATA"):
-                if line.startswith("License:"):
-                    return line.split(":", 1)[1].strip()
-            for line in dist.get_metadata_lines("PKG-INFO"):
-                if line.startswith("License:"):
-                    return line.split(":", 1)[1].strip()
+            dist = importlib_metadata.distribution(package_name)
+            metadata_text = dist.metadata["License"]
+            if metadata_text:
+                return metadata_text
             
-            license_files = ["LICENSE", "LICENSE.txt", "COPYING"]
-            for root, _, files in os.walk(dist.location):
-                for file in license_files:
+            license_files = ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING")
+            if not dist._path:
+                return None
+            package_root = Path(dist._path).parent
+            for root, _, files in os.walk(package_root):
+                for file in files:
                     if file in license_files:
-                        with open(os.path.join(root, file), "r", encoding="utf-8", errors="ignore") as f:
-                            content = f.read(1024)
-                            if "MIT License" in content: return "MIT License"
-                            if "Apache License" in content: return "Apache License 2.0"
-                            if "GNU General Public License" in content: return "GPL"
+                        try:
+                            with open(os.path.join(root, file), "r", encoding="utf-8", errors="ignore") as f:
+                                content = f.read()
+                        except OSError:
+                            continue
+                        if "MIT License" in content: return "MIT License"
+                        if "Apache License" in content: return "Apache License 2.0"
+                        if "GNU General Public License" in content: return "GPL"
             
         except Exception as e:
             logger.debug(f"Could not determine license for {package_name}: {e}")
@@ -341,7 +370,7 @@ class AdvancedPythonDependencyAnalyzer:
         """تقرير شامل متقدم مع تحليلات إضافية"""
         report = {
             "metadata": {
-                "generated_at": datetime.now(pytz.UTC).isoformat(),
+                "generated_at": datetime.now(timezone.utc).isoformat(),
                 "analyzer_version": "3.0.0",
                 "python_version": sys.version,
                 "platform": platform.platform(),
@@ -480,7 +509,6 @@ class AdvancedPythonDependencyAnalyzer:
         return ""
 
 
-from datetime import datetime
 from packaging.version import Version
 
 
